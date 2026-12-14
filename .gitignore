@@ -1,0 +1,21 @@
+# Ignore everything by default.
+*
+
+# Allow Git to traverse directories and keep Python source files.
+!*/
+!*.py
+!.gitignore
+
+# Documentation and generated visualizations are never versioned.
+Latex/
+**/images/
+
+# Ignore datasets, serialized data, reports, and generated files explicitly.
+*.csv
+*.pkl
+*.pdf
+*.aux
+*.log
+*.out
+*.synctex.gz
+*.json
