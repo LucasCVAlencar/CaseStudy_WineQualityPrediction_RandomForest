@@ -1,11 +1,14 @@
+import argparse
 import json
 import pickle
 from pathlib import Path
+from time import perf_counter
 from typing import Literal
 
 import matplotlib
 import pandas as pd
-from sklearn.metrics import accuracy_score
+from sklearn.metrics import accuracy_score, confusion_matrix, mean_absolute_error
+from sklearn.model_selection import RepeatedStratifiedKFold
 
 from Boosting_Model import create_boosting_model
 
@@ -16,6 +19,9 @@ import matplotlib.pyplot as plt
 WineType = Literal["red", "white"]
 SCORE_COLUMN = "quality"
 ROUNDS = 5
+RUNS = 20
+FOLDS = 5
+SPLITTER_RANDOM_STATE = 42
 WINE_TYPE: WineType = "white"  # Change to "white" for the white wine data.
 
 
@@ -201,16 +207,185 @@ def train_round(
     return metrics
 
 
-if __name__ == "__main__":
-    metrics_by_round = []
-    for round_number in range(1, ROUNDS + 1):
-        metrics_by_round.append(train_round(WINE_TYPE, round_number))
-    print("\nAverage accuracy across rounds:")
-    for split_name in ("train", "validation", "test"):
-        average_accuracy = sum(
-            metrics[split_name]["accuracy"] for metrics in metrics_by_round
-        ) / len(metrics_by_round)
+def train_repeated_cross_validation(
+    wine_type: WineType,
+    runs: int = RUNS,
+    folds: int = FOLDS,
+) -> dict[str, object]:
+    """Train and evaluate Gradient Boosting over repeated stratified folds."""
+    data_frame = pd.read_pickle(
+        Path(__file__).parent.parent / f"clean_{wine_type}_dataset.pkl"
+    )
+    features = data_frame.drop(columns=[SCORE_COLUMN])
+    target = data_frame[SCORE_COLUMN]
+    splitter = RepeatedStratifiedKFold(
+        n_splits=folds,
+        n_repeats=runs,
+        random_state=SPLITTER_RANDOM_STATE,
+    )
+    metrics_by_split = {
+        split_name: {"mae": [], "accuracy": [], "tolerance_1": []}
+        for split_name in ("train", "test")
+    }
+    test_actual_values = []
+    test_predictions = []
+
+    for split_number, (train_indices, test_indices) in enumerate(
+        splitter.split(features, target),
+        start=1,
+    ):
+        run_number = (split_number - 1) // folds + 1
+        fold_number = (split_number - 1) % folds + 1
+        train_features = features.iloc[train_indices]
+        train_target = target.iloc[train_indices]
+        test_features = features.iloc[test_indices]
+        test_target = target.iloc[test_indices]
+
+        model = create_boosting_model(
+            random_state=run_number * folds + fold_number
+        )
+        model.fit(train_features, train_target)
+
+        for split_name, split_features, split_target in (
+            ("train", train_features, train_target),
+            ("test", test_features, test_target),
+        ):
+            predictions = pd.Series(
+                model.predict(split_features),
+                index=split_target.index,
+            )
+            metrics_by_split[split_name]["mae"].append(
+                float(mean_absolute_error(split_target, predictions))
+            )
+            metrics_by_split[split_name]["accuracy"].append(
+                float(accuracy_score(split_target, predictions))
+            )
+            metrics_by_split[split_name]["tolerance_1"].append(
+                float(predictions.sub(split_target).abs().le(1).mean())
+            )
+            if split_name == "test":
+                test_actual_values.extend(split_target.tolist())
+                test_predictions.extend(predictions.tolist())
+
         print(
-            f"Average {split_name.title()}: "
-            f"accuracy={average_accuracy:.4f}"
+            f"{wine_type.title()} run {run_number:02d}/{runs}, "
+            f"fold {fold_number}/{folds}: "
+            f"test_accuracy="
+            f"{metrics_by_split['test']['accuracy'][-1]:.4f}"
+        )
+
+    results: dict[str, object] = {
+        "wine_type": wine_type,
+        "runs": runs,
+        "folds": folds,
+        "total_folds": runs * folds,
+        "splitter": "RepeatedStratifiedKFold",
+        "splitter_random_state": SPLITTER_RANDOM_STATE,
+    }
+    for split_name, split_metrics in metrics_by_split.items():
+        fold_maes = split_metrics["mae"]
+        run_mae_means = [
+            float(pd.Series(fold_maes[start:start + folds]).mean())
+            for start in range(0, len(fold_maes), folds)
+        ]
+        results[split_name] = {
+            "mae_mean": float(pd.Series(run_mae_means).mean()),
+            "mae_std": float(pd.Series(run_mae_means).std(ddof=1)),
+            "mae_run_means": run_mae_means,
+            "accuracy_mean": float(
+                pd.Series(split_metrics["accuracy"]).mean()
+            ),
+            "tolerance_1_mean": float(
+                pd.Series(split_metrics["tolerance_1"]).mean()
+            ),
+        }
+
+    actual = pd.Series(test_actual_values)
+    predicted = pd.Series(test_predictions)
+    labels = [int(label) for label in sorted(
+        set(actual.unique()) | set(predicted.unique())
+    )]
+    matrix = confusion_matrix(actual, predicted, labels=labels)
+    score_accuracy = {}
+    for score in sorted(actual.unique()):
+        score_mask = actual == score
+        exact_correct = int(predicted[score_mask].eq(score).sum())
+        tolerance_correct = int(
+            predicted[score_mask].sub(score).abs().le(1).sum()
+        )
+        score_accuracy[str(score)] = {
+            "total": int(score_mask.sum()),
+            "exact_correct": exact_correct,
+            "exact_accuracy_percentage": float(
+                exact_correct / score_mask.sum() * 100
+            ),
+            "tolerance_1_correct": tolerance_correct,
+            "tolerance_1_accuracy_percentage": float(
+                tolerance_correct / score_mask.sum() * 100
+            ),
+        }
+
+    predicted_classes = predicted.round().astype(int)
+    precision_by_predicted_score = {}
+    for score in range(3, 10):
+        predicted_mask = predicted_classes == score
+        predicted_total = int(predicted_mask.sum())
+        tolerance_1_correct = int(
+            predicted.sub(actual).abs().le(1)[predicted_mask].sum()
+        )
+        precision_by_predicted_score[str(score)] = {
+            "predicted_total": predicted_total,
+            "tolerance_1_correct": tolerance_1_correct,
+            "tolerance_1_precision_percentage": (
+                float(tolerance_1_correct / predicted_total * 100)
+                if predicted_total
+                else None
+            ),
+        }
+    results["test_accuracy_by_score"] = score_accuracy
+    results["confusion_matrix_labels"] = labels
+    results["confusion_matrix"] = matrix.tolist()
+    results["test_precision_by_predicted_score_tolerance_1"] = (
+        precision_by_predicted_score
+    )
+
+    output_path = Path(__file__).parent / (
+        f"boosting_metrics_{wine_type}_{runs}runs_{folds}folds.json"
+    )
+    with output_path.open("w", encoding="utf-8") as file:
+        json.dump(results, file, indent=2)
+    return results
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "wine_type",
+        nargs="?",
+        choices=("red", "white"),
+        help="Wine dataset to evaluate; defaults to both.",
+    )
+    selected_wine_type = parser.parse_args().wine_type
+    wine_types: tuple[WineType, ...] = (
+        (selected_wine_type,)
+        if selected_wine_type is not None
+        else ("red", "white")
+    )
+
+    for wine_type in wine_types:
+        training_start = perf_counter()
+        results = train_repeated_cross_validation(wine_type)
+        print(f"\n{wine_type.title()} wine mean metrics across folds:")
+        for split_name in ("train", "test"):
+            metrics = results[split_name]
+            print(
+                f"{split_name.title()}: "
+                f"MAE={metrics['mae_mean']:.4f} +/- "
+                f"{metrics['mae_std']:.4f}, "
+                f"accuracy={metrics['accuracy_mean']:.4f}, "
+                f"T1={metrics['tolerance_1_mean']:.4f}"
+            )
+        print(
+            f"Total training and evaluation time: "
+            f"{perf_counter() - training_start:.2f} seconds"
         )
